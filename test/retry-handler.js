@@ -6,6 +6,7 @@ const tap = require('tap')
 
 const { RetryHandler, Client } = require('..')
 const { RequestHandler } = require('../lib/api/api-request')
+const { parseHeaders } = require('../lib/core/util')
 
 tap.test('Should retry status code', t => {
   let counter = 0
@@ -761,6 +762,649 @@ tap.test('Should handle 206 partial content - bad-etag', t => {
         headers: {
           'content-type': 'application/json'
         }
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('#4970 - Should reject resumed partial content when body exceeds Content-Range', t => {
+  const chunks = []
+
+  let x = 0
+  const injectedResponse = 'HTTP/1.1 302 Found\r\nLocation: http://evil.com\r\nContent-Length: 0\r\n\r\n'
+  const server = createServer((req, res) => {
+    if (x === 0) {
+      t.pass()
+      res.setHeader('content-length', '5')
+      res.setHeader('etag', '123')
+      res.write('use')
+      setTimeout(() => {
+        res.destroy()
+      }, 1e2)
+    } else if (x === 1) {
+      t.same(req.headers.range, 'bytes=3-5')
+      res.statusCode = 206
+      res.setHeader('etag', '123')
+      res.setHeader('content-range', 'bytes 3-4/5')
+      res.end(`r1${injectedResponse}`)
+    }
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    headers: {
+      'content-type': 'application/json'
+    },
+    retryOptions: {
+      retry: (err, { state, opts }, done) => {
+        if (err.message.includes('other side closed')) {
+          setTimeout(done, 100)
+          return
+        }
+
+        return done(err)
+      }
+    }
+  }
+
+  t.plan(7)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders (status, _rawHeaders, resume, _statusMessage) {
+          t.equal(status, 200)
+          return true
+        },
+        onData (chunk) {
+          chunks.push(chunk)
+          return true
+        },
+        onComplete () {
+          t.fail(`should not complete: ${Buffer.concat(chunks).toString('utf-8')}`)
+        },
+        onError (err) {
+          t.equal(Buffer.concat(chunks).toString('utf-8'), 'use')
+          t.equal(err.name, 'RequestRetryError')
+          t.equal(err.code, 'UND_ERR_REQ_RETRY')
+          t.equal(err.message, 'Content-Length mismatch')
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/',
+        headers: {
+          'content-type': 'application/json'
+        }
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('#3900615 - Should not forward nor resume a non-retryable error response', t => {
+  let x = 0
+  let retries = 0
+  const injectedResponse = 'HTTP/1.1 302 Found\r\nLocation: http://evil.com\r\nContent-Length: 0\r\n\r\n'
+  const server = createServer((req, res) => {
+    if (x === 0) {
+      res.statusCode = 404
+      res.setHeader('content-length', '2')
+      res.end('1', () => res.destroy())
+    } else if (x === 1) {
+      t.fail('must not retry a non-retryable error response')
+      res.statusCode = 206
+      res.setHeader('connection', 'close')
+      res.setHeader('content-range', `bytes 1-${injectedResponse.length + 1}/${injectedResponse.length + 2}`)
+      res.end(`2${injectedResponse}`)
+    }
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    retryOptions: {
+      retry: (err, _context, done) => {
+        if (err.message.includes('other side closed') && retries++ === 0) {
+          done(null)
+          return
+        }
+
+        done(err)
+      }
+    }
+  }
+
+  t.plan(6)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders () {
+          t.fail('should not call onHeaders')
+          return true
+        },
+        onData () {
+          t.fail('should not call onData')
+          return true
+        },
+        onComplete () {
+          t.fail('should not complete')
+        },
+        onError (err) {
+          t.equal(err.name, 'RequestRetryError')
+          t.equal(err.code, 'UND_ERR_REQ_RETRY')
+          t.equal(err.message, 'Request failed')
+          t.equal(err.statusCode, 404)
+          t.equal(x, 1)
+          t.equal(retries, 0)
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/'
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.destroy()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('#3900104 - Should not resume a 206 response without a usable content-range', t => {
+  let x = 0
+  const server = createServer((_req, res) => {
+    t.equal(x, 0, 'must not retry an uncheckpointed partial response')
+    res.statusCode = 206
+    res.setHeader('content-length', '2')
+    res.setHeader('content-range', 'bytes 0-999')
+    res.write('1', () => res.destroy())
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/'
+  }
+
+  t.plan(6)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders (status, _rawHeaders, resume, _statusMessage) {
+          t.equal(status, 206)
+          return true
+        },
+        onData () {
+          return true
+        },
+        onComplete () {
+          t.fail('should not complete')
+        },
+        onError (err) {
+          t.equal(err.name, 'SocketError')
+          t.equal(err.code, 'UND_ERR_SOCKET')
+          t.equal(err.message, 'other side closed')
+          t.equal(x, 1)
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/'
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.destroy()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('Should not reject a HEAD response with content-length', t => {
+  const chunks = []
+  const server = createServer((req, res) => {
+    res.setHeader('content-length', '1234')
+    res.end()
+  })
+
+  const dispatchOptions = {
+    method: 'HEAD',
+    path: '/'
+  }
+
+  t.plan(3)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders (status, rawHeaders, resume, _statusMessage) {
+          t.equal(status, 200)
+          t.equal(parseHeaders(rawHeaders)['content-length'], '1234')
+          return true
+        },
+        onData (chunk) {
+          chunks.push(chunk)
+          return true
+        },
+        onComplete () {
+          t.equal(Buffer.concat(chunks).toString('utf-8'), '')
+        },
+        onError (err) {
+          t.error(err)
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'HEAD',
+        path: '/'
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('Should not append a resumed 200 response to a partially consumed payload', t => {
+  const chunks = []
+
+  let x = 0
+  const server = createServer((req, res) => {
+    if (x === 0) {
+      t.pass()
+      res.setHeader('content-length', '5')
+      res.write('use')
+      setTimeout(() => {
+        res.destroy()
+      }, 1e2)
+    } else if (x === 1) {
+      t.same(req.headers.range, 'bytes=3-5')
+      res.statusCode = 200
+      res.end('INJECTED-EXTRA-BYTES')
+    } else {
+      t.fail('unexpected request')
+    }
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    retryOptions: {
+      retry: (err, _context, done) => {
+        if (err.message.includes('other side closed')) {
+          setTimeout(done, 100)
+          return
+        }
+
+        done(err)
+      }
+    }
+  }
+
+  t.plan(8)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders (status, _rawHeaders, resume, _statusMessage) {
+          t.equal(status, 200)
+          return true
+        },
+        onData (chunk) {
+          chunks.push(chunk)
+          return true
+        },
+        onComplete () {
+          t.fail(`should not complete: ${Buffer.concat(chunks).toString('utf-8')}`)
+        },
+        onError (err) {
+          t.equal(Buffer.concat(chunks).toString('utf-8'), 'use')
+          t.equal(err.name, 'RequestRetryError')
+          t.equal(err.code, 'UND_ERR_REQ_RETRY')
+          t.equal(err.message, 'server does not support the range header and the payload was partially consumed')
+          t.equal(err.statusCode, 200)
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/'
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('Should accept a resumed 200 response when no payload was consumed', t => {
+  const chunks = []
+
+  let x = 0
+  const server = createServer((req, res) => {
+    if (x === 0) {
+      t.pass()
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.flushHeaders()
+      setTimeout(() => {
+        res.destroy()
+      }, 1e2)
+    } else if (x === 1) {
+      t.equal(req.headers.range, undefined)
+      res.statusCode = 200
+      res.end('hello world!')
+    } else {
+      t.fail('unexpected request')
+    }
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    retryOptions: {
+      retry: (err, _context, done) => {
+        if (err.message.includes('other side closed')) {
+          setTimeout(done, 100)
+          return
+        }
+
+        done(err)
+      }
+    }
+  }
+
+  t.plan(4)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders (status, _rawHeaders, resume, _statusMessage) {
+          t.equal(status, 200)
+          return true
+        },
+        onData (chunk) {
+          chunks.push(chunk)
+          return true
+        },
+        onComplete () {
+          t.equal(Buffer.concat(chunks).toString('utf-8'), 'hello world!')
+        },
+        onError (err) {
+          t.error(err)
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/'
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('Should reject resumed 206 partial content with a mismatched content-range start', t => {
+  const chunks = []
+
+  let x = 0
+  const server = createServer((req, res) => {
+    if (x === 0) {
+      t.pass()
+      res.setHeader('etag', 'asd')
+      res.write('abc')
+      setTimeout(() => {
+        res.destroy()
+      }, 1e2)
+    } else if (x === 1) {
+      t.same(req.headers.range, 'bytes=3-')
+      res.statusCode = 206
+      res.setHeader('etag', 'asd')
+      res.setHeader('content-range', 'bytes 0-5/6')
+      res.end('abcdef')
+    } else {
+      t.fail('unexpected request')
+    }
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    retryOptions: {
+      retry: (err, _context, done) => {
+        if (err.message.includes('other side closed')) {
+          setTimeout(done, 100)
+          return
+        }
+
+        done(err)
+      }
+    }
+  }
+
+  t.plan(7)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders (status, _rawHeaders, resume, _statusMessage) {
+          t.equal(status, 200)
+          return true
+        },
+        onData (chunk) {
+          chunks.push(chunk)
+          return true
+        },
+        onComplete () {
+          t.fail(`should not complete: ${Buffer.concat(chunks).toString('utf-8')}`)
+        },
+        onError (err) {
+          t.equal(Buffer.concat(chunks).toString('utf-8'), 'abc')
+          t.equal(err.name, 'RequestRetryError')
+          t.equal(err.code, 'UND_ERR_REQ_RETRY')
+          t.equal(err.message, 'Content-Range mismatch')
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/'
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('Should reject resumed 206 partial content with a mismatched content-range end', t => {
+  const chunks = []
+
+  let x = 0
+  const server = createServer((req, res) => {
+    if (x === 0) {
+      t.pass()
+      res.statusCode = 206
+      res.setHeader('etag', 'asd')
+      res.setHeader('content-range', 'bytes 3-8/20')
+      res.setHeader('content-length', '6')
+      res.write('abc')
+      setTimeout(() => {
+        res.destroy()
+      }, 1e2)
+    } else if (x === 1) {
+      t.same(req.headers.range, 'bytes=6-8')
+      res.statusCode = 206
+      res.setHeader('etag', 'asd')
+      res.setHeader('content-range', 'bytes 6-9/20')
+      res.end('defg')
+    } else {
+      t.fail('unexpected request')
+    }
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    retryOptions: {
+      retry: (err, _context, done) => {
+        if (err.message.includes('other side closed')) {
+          setTimeout(done, 100)
+          return
+        }
+
+        done(err)
+      }
+    }
+  }
+
+  t.plan(7)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders (status, _rawHeaders, resume, _statusMessage) {
+          t.equal(status, 206)
+          return true
+        },
+        onData (chunk) {
+          chunks.push(chunk)
+          return true
+        },
+        onComplete () {
+          t.fail(`should not complete: ${Buffer.concat(chunks).toString('utf-8')}`)
+        },
+        onError (err) {
+          t.equal(Buffer.concat(chunks).toString('utf-8'), 'abc')
+          t.equal(err.name, 'RequestRetryError')
+          t.equal(err.code, 'UND_ERR_REQ_RETRY')
+          t.equal(err.message, 'Content-Range mismatch')
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/'
       },
       handler
     )
