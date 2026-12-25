@@ -2,7 +2,11 @@
 
 const { test } = require('tap')
 const { BalancedPool, Pool, Client, errors } = require('..')
+const { EventEmitter } = require('events')
+const fs = require('fs')
 const { createServer } = require('http')
+const https = require('https')
+const path = require('path')
 const { promisify } = require('util')
 
 test('throws when factory is not a function', (t) => {
@@ -563,3 +567,98 @@ for (const [index, { config, expected, expectedRatios, iterations = 9, expectedC
     await client.close()
   })
 }
+
+test('forwards TLS certificate validation callbacks', async (t) => {
+  t.plan(2)
+
+  const server = https.createServer({
+    key: fs.readFileSync(path.join(__dirname, 'fixtures', 'key.pem')),
+    cert: fs.readFileSync(path.join(__dirname, 'fixtures', 'cert.pem'))
+  }, (req, res) => {
+    res.end('ok')
+  })
+  t.teardown(server.close.bind(server))
+  await promisify(server.listen).call(server, 0)
+
+  const expectedError = new Error('rejected by custom checkServerIdentity')
+  let identityChecks = 0
+  const pool = new BalancedPool(`https://localhost:${server.address().port}`, {
+    connect: {
+      ca: fs.readFileSync(path.join(__dirname, 'fixtures', 'ca.pem'), 'utf8'),
+      servername: 'agent1',
+      checkServerIdentity () {
+        identityChecks++
+        return expectedError
+      }
+    }
+  })
+  t.teardown(() => pool.close())
+
+  await t.rejects(
+    pool.request({ path: '/', method: 'GET' }),
+    /rejected by custom checkServerIdentity/
+  )
+  t.equal(identityChecks, 1)
+})
+
+test('copies connect and tls options before storing them', (t) => {
+  t.plan(4)
+
+  const connect = { timeout: 100 }
+  const tls = { servername: 'agent1' }
+  let capturedOptions
+  const pool = new BalancedPool([], {
+    connect,
+    tls,
+    factory (origin, options) {
+      capturedOptions = options
+      return new Pool(origin, options)
+    }
+  })
+  t.teardown(() => pool.close())
+
+  connect.timeout = 200
+  tls.servername = 'agent2'
+  pool.addUpstream('https://localhost:3000')
+
+  t.not(capturedOptions.connect, connect)
+  t.not(capturedOptions.tls, tls)
+  t.same(capturedOptions.connect, { timeout: 100 })
+  t.same(capturedOptions.tls, { servername: 'agent1' })
+})
+
+test('should not be vulnerable to __proto__ pollution via options', (t) => {
+  t.plan(3)
+
+  let capturedOpts
+
+  // Simulate attacker-controlled options with __proto__ property
+  const attackerOptions = JSON.parse(`
+    {
+      "__proto__": {
+        "polluted": "YES",
+        "connections": 1
+      }
+    }
+  `)
+
+  attackerOptions.factory = (origin, opts) => {
+    capturedOpts = opts
+
+    const stub = new EventEmitter()
+    stub.dispatch = () => true
+    stub.close = () => Promise.resolve()
+    stub.destroy = () => Promise.resolve()
+    stub.destroyed = false
+    stub.closed = false
+
+    return stub
+  }
+
+  new BalancedPool(['http://localhost/'], attackerOptions) // eslint-disable-line no-new
+
+  // Verify that the captured options do not have polluted prototype
+  t.equal(capturedOpts.polluted, undefined, 'polluted property should not exist on options')
+  t.equal(Object.getPrototypeOf(capturedOpts).polluted, undefined, 'prototype should not be polluted')
+  t.equal({}.polluted, undefined, 'global Object.prototype should not be polluted')
+})
