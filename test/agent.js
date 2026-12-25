@@ -1,7 +1,11 @@
 'use strict'
 
 const { test, teardown } = require('tap')
+const { once } = require('events')
+const fs = require('fs')
 const http = require('http')
+const https = require('https')
+const path = require('path')
 const { PassThrough } = require('stream')
 const { kRunning } = require('../lib/core/symbols')
 const {
@@ -777,6 +781,108 @@ test('the dispatcher is truly global', t => {
   const undiciFresh = importFresh('../index.js')
   t.equal(agent, undiciFresh.getGlobalDispatcher())
   t.end()
+})
+
+test('forwards TLS certificate validation callbacks via tls option', async (t) => {
+  t.plan(2)
+
+  const server = https.createServer({
+    key: fs.readFileSync(path.join(__dirname, 'fixtures', 'key.pem')),
+    cert: fs.readFileSync(path.join(__dirname, 'fixtures', 'cert.pem'))
+  }, (req, res) => {
+    res.end('ok')
+  })
+  t.teardown(server.close.bind(server))
+  server.listen(0)
+  await once(server, 'listening')
+
+  const expectedError = new Error('rejected by custom checkServerIdentity')
+  let identityChecks = 0
+  const agent = new Agent({
+    tls: {
+      ca: fs.readFileSync(path.join(__dirname, 'fixtures', 'ca.pem'), 'utf8'),
+      servername: 'agent1',
+      checkServerIdentity () {
+        identityChecks++
+        return expectedError
+      }
+    }
+  })
+  t.teardown(() => agent.close())
+
+  await t.rejects(
+    request(`https://localhost:${server.address().port}`, { dispatcher: agent }),
+    /rejected by custom checkServerIdentity/
+  )
+  t.equal(identityChecks, 1)
+})
+
+test('forwards TLS certificate validation callbacks via connect option', async (t) => {
+  t.plan(2)
+
+  const server = https.createServer({
+    key: fs.readFileSync(path.join(__dirname, 'fixtures', 'key.pem')),
+    cert: fs.readFileSync(path.join(__dirname, 'fixtures', 'cert.pem'))
+  }, (req, res) => {
+    res.end('ok')
+  })
+  t.teardown(server.close.bind(server))
+  server.listen(0)
+  await once(server, 'listening')
+
+  const expectedError = new Error('rejected by custom checkServerIdentity')
+  let identityChecks = 0
+  const agent = new Agent({
+    connect: {
+      ca: fs.readFileSync(path.join(__dirname, 'fixtures', 'ca.pem'), 'utf8'),
+      servername: 'agent1',
+      checkServerIdentity () {
+        identityChecks++
+        return expectedError
+      }
+    }
+  })
+  t.teardown(() => agent.close())
+
+  await t.rejects(
+    request(`https://localhost:${server.address().port}`, { dispatcher: agent }),
+    /rejected by custom checkServerIdentity/
+  )
+  t.equal(identityChecks, 1)
+})
+
+test('copies connect and tls options before storing them', async (t) => {
+  t.plan(4)
+
+  const server = http.createServer((req, res) => {
+    res.end('ok')
+  })
+  t.teardown(server.close.bind(server))
+  server.listen(0)
+  await once(server, 'listening')
+
+  const connect = { timeout: 100 }
+  const tls = { servername: 'agent1' }
+  let capturedOptions
+  const agent = new Agent({
+    connect,
+    tls,
+    factory (origin, options) {
+      capturedOptions = options
+      return new Pool(origin, options)
+    }
+  })
+  t.teardown(() => agent.close())
+
+  connect.timeout = 200
+  tls.servername = 'agent2'
+  const res = await request(`http://localhost:${server.address().port}`, { dispatcher: agent })
+  await res.body.text()
+
+  t.not(capturedOptions.connect, connect)
+  t.not(capturedOptions.tls, tls)
+  t.same(capturedOptions.connect, { timeout: 100 })
+  t.same(capturedOptions.tls, { servername: 'agent1' })
 })
 
 teardown(() => process.exit())
