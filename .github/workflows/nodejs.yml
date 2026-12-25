@@ -5,37 +5,170 @@
 name: Node CI
 
 on:
-  push:
-    branches:
-     - current
-     - next
-     - 'v*'
-  pull_request:
+  # SEAL: push/pull_request triggers removed so the ali-security fork only runs
+  # this workflow on dispatch.
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated tap test files to run instead of the full suite (empty = full suite)'
+        required: false
+        default: ''
 
 jobs:
   build:
     name: Test
-    uses: pkgjs/action/.github/workflows/node-test.yaml@v0.1.7
-    with:
-      runs-on: ubuntu-latest, windows-latest
-      test-command: npm run coverage:ci
-      timeout-minutes: 15
-      post-test-steps: |
-        - name: Coverage Report
-          uses: codecov/codecov-action@v3
-      include: |
-        - runs-on: ubuntu-latest
-          node-version: 16.8
-      exclude: |
-        - runs-on: windows-latest
-          node-version: 14
-        - runs-on: windows-latest
-          node-version: 16
+    # SEAL: inlined from pkgjs/action/.github/workflows/node-test.yaml@v0.1.7
+    # (a reusable-workflow job cannot carry timeout-minutes). The matrix is the one
+    # pkgjs computes for engines.node ">=14.0" under its baked v0.1.7 LTS schedule
+    # ([20, 18, 16, 14]) x [ubuntu-latest, windows-latest], with upstream's own
+    # include (ubuntu 16.8) and exclude (windows 14, windows 16) lists, plus a
+    # Node 22 ubuntu leg for the publish runtime line.
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 18, 16, 14]
+        runs-on: [ubuntu-latest, windows-latest]
+        include:
+          - runs-on: ubuntu-latest
+            node-version: 16.8
+          - runs-on: ubuntu-latest
+            node-version: 22
+        exclude:
+          - runs-on: windows-latest
+            node-version: 14
+          - runs-on: windows-latest
+            node-version: 16
+    steps:
+      - uses: actions/checkout@8ade135a41bc03ea155e62e844d188df1ea18608 # v4.1.0
+        with:
+          persist-credentials: false
+
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@8f152de45cc393bb48ce5d89d36b731f54556e65 # v4.0.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: package.json
+
+      - name: Print version information
+        run: |
+          echo OS: $(node -p "os.version()")
+          echo Node.js: $(node --version)
+          echo npm: $(npm --version)
+          echo git: $(git --version)
+
+      # SEAL: resolve devDependencies as of the 5.29.0 release date; without it the
+      # Node 14/16 legs pull devDependency releases that require newer Node.
+      - name: Pin npm registry time machine
+        run: |
+          npm config set registry https://time-machines-npm.sealsecurity.io/
+          npm config set //time-machines-npm.sealsecurity.io/:_authToken 2025-03-19T18:00:34.079Z
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run tests
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            node scripts/generate-pem && npx tap ${{ inputs.test-filter }}
+          else
+            npm run coverage:ci
+          fi
+
+      - name: Report skipped tests and reasons
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          node - <<'EOF'
+          const fs = require('fs')
+          const path = require('path')
+          const walk = (dir, pred, out = []) => {
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              const p = path.join(dir, e.name)
+              if (e.isDirectory()) walk(p, pred, out)
+              else if (pred(p)) out.push(p)
+            }
+            return out
+          }
+          console.log(`=== Runtime: Node ${process.versions.node} on ${process.platform} ===`)
+          console.log('=== Suites gated by scripts/verifyVersion (skipped as a whole on older Node; see "Required Node.js >=X ... Skipping" lines above) ===')
+          const scripts = require('./package.json').scripts
+          for (const [name, cmd] of Object.entries(scripts)) {
+            const m = /verifyVersion(?:\.js)? (\d+)/.exec(cmd)
+            if (m && name.startsWith('test:')) {
+              const skipped = Number(process.versions.node.split('.')[0]) < Number(m[1])
+              console.log(`${name}: requires Node >=${m[1]} -- ${skipped ? 'SKIPPED on this runtime (reason: Node too old for this suite)' : 'ran on this runtime'}`)
+            }
+          }
+          console.log('=== Skipped WPT entries: skip:true in test/wpt/status (upstream expectations) ===')
+          for (const file of walk(path.join('test', 'wpt', 'status'), p => p.endsWith('.status.json'))) {
+            const visit = (node, keys) => {
+              if (node.skip === true) {
+                const why = node.note || node['//'] || 'upstream WPT expectations mark it skip:true (no note given upstream)'
+                console.log(`SKIP ${file} :: ${keys.join('/')} -- reason: ${why}`)
+              }
+              for (const [k, v] of Object.entries(node)) {
+                if (v && typeof v === 'object' && !Array.isArray(v)) visit(v, [...keys, k])
+              }
+            }
+            visit(JSON.parse(fs.readFileSync(file, 'utf8')), [])
+          }
+          console.log('=== tap/jest skip declarations: each test is skipped only when its condition holds on this runtime/OS ===')
+          const tests = walk('test', p => /\.(c|m)?js$/.test(p) && !p.split(path.sep).includes('fixtures') && !p.startsWith(path.join('test', 'wpt')))
+          for (const file of tests) {
+            fs.readFileSync(file, 'utf8').split(/\r?\n/).forEach((line, i) => {
+              if (!/\bskip\b/.test(line)) return
+              const tag = /\b(it|test|describe)\.skip\(/.test(line) ? '  [disabled unconditionally upstream]' : ''
+              console.log(`${file}:${i + 1}: ${line.trim()}${tag}`)
+            })
+          }
+          EOF
+
+  pack:
+    # SEAL: upstream has no workflow that packs the release tarball; this job
+    # produces it on the runtime the public tarball was packed with (Node 22.14.0,
+    # which bundles npm 10.9.2).
+    name: Pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@8ade135a41bc03ea155e62e844d188df1ea18608 # v4.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8f152de45cc393bb48ce5d89d36b731f54556e65 # v4.0.0
+        with:
+          node-version: 22.14.0
+          cache: npm
+          cache-dependency-path: package.json
+
+      - name: Pin npm registry time machine
+        run: |
+          npm config set registry https://time-machines-npm.sealsecurity.io/
+          npm config set //time-machines-npm.sealsecurity.io/:_authToken 2025-03-19T18:00:34.079Z
+
+      # --ignore-scripts: the `prepare` lifecycle runs `husky install`, a git-hook
+      # installer that is irrelevant to the packed tarball.
+      - name: Pack
+        run: |
+          npm install --ignore-scripts
+          npm pack --ignore-scripts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: undici-tgz
+          path: undici-5.29.0.tgz
+          if-no-files-found: error
+
   automerge:
-    if: >
-      github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    # SEAL: dependabot automerge has nothing to do on the fork.
+    if: false
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: write
       contents: write

@@ -13,7 +13,8 @@ test('Implements " Iterator" properly', (t) => {
       const IteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()))
       const iteratorProto = Object.getPrototypeOf(gen)
 
-      t.ok(gen.constructor === Object)
+      // SEAL: Node >= 22 (V8 12) exposes a global Iterator, which becomes %IteratorPrototype%.constructor
+      t.ok(gen.constructor === (typeof Iterator === 'function' ? Iterator : Object))
       t.ok(gen.prototype === undefined)
       // eslint-disable-next-line no-proto
       t.equal(gen.__proto__[Symbol.toStringTag], 'Headers Iterator')
@@ -39,7 +40,8 @@ test('Implements " Iterator" properly', (t) => {
       const IteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()))
       const iteratorProto = Object.getPrototypeOf(gen)
 
-      t.ok(gen.constructor === Object)
+      // SEAL: Node >= 22 (V8 12) exposes a global Iterator, which becomes %IteratorPrototype%.constructor
+      t.ok(gen.constructor === (typeof Iterator === 'function' ? Iterator : Object))
       t.ok(gen.prototype === undefined)
       // eslint-disable-next-line no-proto
       t.equal(gen.__proto__[Symbol.toStringTag], 'FormData Iterator')
