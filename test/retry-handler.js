@@ -372,7 +372,7 @@ tap.test('Should handle 206 partial content', t => {
       }, 1e2)
     } else if (x === 1) {
       t.same(req.headers.range, 'bytes=3-')
-      res.setHeader('content-range', 'bytes 3-6/6')
+      res.setHeader('content-range', 'bytes 3-5/6')
       res.setHeader('etag', 'asd')
       res.statusCode = 206
       res.end('def')
@@ -457,6 +457,236 @@ tap.test('Should handle 206 partial content', t => {
   })
 })
 
+tap.test('Should reject initial 206 partial content with mismatched content-length', t => {
+  let x = 0
+  const server = createServer((req, res) => {
+    if (x === 0) {
+      t.same(req.headers.range, 'bytes=0-99')
+      res.statusCode = 206
+      res.setHeader('content-range', 'bytes 0-99/300')
+      res.setHeader('content-length', '300')
+      res.end('1'.repeat(99))
+      res.socket.destroy()
+    } else if (x === 1) {
+      res.statusCode = 206
+      res.setHeader('content-range', 'bytes 99-99/300')
+      res.setHeader('content-length', '1')
+      res.end('1')
+    }
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    headers: {
+      range: 'bytes=0-99'
+    }
+  }
+
+  t.plan(5)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders () {
+          t.fail('should not call onHeaders')
+          return true
+        },
+        onData () {
+          t.fail('should not call onData')
+          return true
+        },
+        onComplete () {
+          t.fail('should not complete')
+        },
+        onError (err) {
+          t.equal(err.name, 'RequestRetryError')
+          t.equal(err.code, 'UND_ERR_REQ_RETRY')
+          t.equal(err.message, 'Content-Length mismatch')
+          t.equal(x, 1)
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/',
+        headers: {
+          range: 'bytes=0-99'
+        }
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('Should reject initial 206 partial content whose content-length exceeds the content-range', t => {
+  let x = 0
+  const server = createServer((req, res) => {
+    t.same(req.headers.range, 'bytes=100-199')
+    res.statusCode = 206
+    res.setHeader('content-range', 'bytes 100-199/300')
+    res.setHeader('content-length', '300')
+    res.end('1'.repeat(300))
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    headers: {
+      range: 'bytes=100-199'
+    }
+  }
+
+  t.plan(5)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders () {
+          t.fail('should not call onHeaders')
+          return true
+        },
+        onData () {
+          t.fail('should not call onData')
+          return true
+        },
+        onComplete () {
+          t.fail('should not complete')
+        },
+        onError (err) {
+          t.equal(err.name, 'RequestRetryError')
+          t.equal(err.code, 'UND_ERR_REQ_RETRY')
+          t.equal(err.message, 'Content-Length mismatch')
+          t.equal(x, 1)
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/',
+        headers: {
+          range: 'bytes=100-199'
+        }
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
+tap.test('Should reject resumed 206 partial content with mismatched content-length', t => {
+  const chunks = []
+
+  let x = 0
+  const server = createServer((req, res) => {
+    if (x === 0) {
+      t.pass()
+      res.setHeader('etag', 'asd')
+      res.write('abc')
+      setTimeout(() => {
+        res.destroy()
+      }, 1e2)
+    } else if (x === 1) {
+      t.same(req.headers.range, 'bytes=3-')
+      res.setHeader('content-range', 'bytes 3-5/6')
+      res.setHeader('content-length', '6')
+      res.setHeader('etag', 'asd')
+      res.statusCode = 206
+      res.end('defghi')
+    }
+    x++
+  })
+
+  const dispatchOptions = {
+    method: 'GET',
+    path: '/',
+    headers: {
+      'content-type': 'application/json'
+    }
+  }
+
+  t.plan(7)
+
+  server.listen(0, () => {
+    const client = new Client(`http://localhost:${server.address().port}`)
+    const handler = new RetryHandler(dispatchOptions, {
+      dispatch: (...args) => {
+        return client.dispatch(...args)
+      },
+      handler: {
+        onConnect () {},
+        onBodySent () {},
+        onHeaders (status, _rawHeaders, resume, _statusMessage) {
+          t.equal(status, 200)
+          return true
+        },
+        onData (chunk) {
+          chunks.push(chunk)
+          return true
+        },
+        onComplete () {
+          t.fail('should not complete')
+        },
+        onError (err) {
+          t.equal(Buffer.concat(chunks).toString('utf-8'), 'abc')
+          t.equal(err.name, 'RequestRetryError')
+          t.equal(err.code, 'UND_ERR_REQ_RETRY')
+          t.equal(err.message, 'Content-Length mismatch')
+        }
+      }
+    })
+
+    client.dispatch(
+      {
+        method: 'GET',
+        path: '/',
+        headers: {
+          'content-type': 'application/json'
+        }
+      },
+      handler
+    )
+
+    t.teardown(async () => {
+      await client.close()
+
+      server.close()
+      await once(server, 'close')
+    })
+  })
+})
+
 tap.test('Should handle 206 partial content - bad-etag', t => {
   const chunks = []
 
@@ -472,7 +702,7 @@ tap.test('Should handle 206 partial content - bad-etag', t => {
       }, 1e2)
     } else if (x === 1) {
       t.same(req.headers.range, 'bytes=3-')
-      res.setHeader('content-range', 'bytes 3-6/6')
+      res.setHeader('content-range', 'bytes 3-5/6')
       res.setHeader('etag', 'erwsd')
       res.statusCode = 206
       res.end('def')
