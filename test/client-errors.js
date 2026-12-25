@@ -818,9 +818,10 @@ test('validate request body', (t) => {
 test('parser error', (t) => {
   t.plan(2)
 
-  const server = net.createServer()
-  server.once('connection', (socket) => {
-    socket.write('asd\n\r213123')
+  const server = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.end('asd\n\r213123')
+    })
   })
   t.teardown(server.close.bind(server))
 
@@ -829,7 +830,7 @@ test('parser error', (t) => {
     t.teardown(client.destroy.bind(client))
 
     client.request({ path: '/', method: 'GET' }, (err) => {
-      t.ok(err)
+      t.type(err, errors.HTTPParserError)
       client.close((err) => {
         t.error(err)
       })

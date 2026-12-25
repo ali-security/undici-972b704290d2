@@ -28,12 +28,12 @@ test('content-encoding header is case-iNsENsITIve', async (t) => {
 
     brotli.write(text)
     brotli.end()
-  }).listen(0)
+  }).listen(0, '127.0.0.1')
 
   t.teardown(server.close.bind(server))
   await once(server, 'listening')
 
-  const response = await fetch(`http://localhost:${server.address().port}`)
+  const response = await fetch(`http://127.0.0.1:${server.address().port}`, { keepalive: false })
 
   t.equal(await response.text(), text)
   t.equal(response.headers.get('content-encoding'), contentCodings)
@@ -54,12 +54,12 @@ test('response decompression according to content-encoding should be handled in 
 
     gzip.write(text)
     gzip.end()
-  }).listen(0)
+  }).listen(0, '127.0.0.1')
 
   t.teardown(server.close.bind(server))
   await once(server, 'listening')
 
-  const response = await fetch(`http://localhost:${server.address().port}`)
+  const response = await fetch(`http://127.0.0.1:${server.address().port}`, { keepalive: false })
 
   t.equal(await response.text(), text)
 })
@@ -78,7 +78,7 @@ function createEncodingChainServer (t, coding, bodyFor) {
       'Content-Type': 'text/plain'
     })
     res.end(bodyFor(encodingCount))
-  }).listen(0)
+  }).listen(0, '127.0.0.1')
 
   t.teardown(server.close.bind(server))
 
@@ -99,7 +99,7 @@ test(`should allow exactly ${MAX_CONTENT_ENCODINGS} content-encodings`, async (t
   const server = createEncodingChainServer(t, 'identity', () => 'test')
   await once(server, 'listening')
 
-  const response = await fetch(`http://localhost:${server.address().port}`, {
+  const response = await fetch(`http://127.0.0.1:${server.address().port}`, {
     keepalive: false,
     headers: { 'x-encoding-count': String(MAX_CONTENT_ENCODINGS) }
   })
@@ -116,7 +116,7 @@ test(`should reject more than ${MAX_CONTENT_ENCODINGS} content-encodings`, async
   await once(server, 'listening')
 
   try {
-    await fetch(`http://localhost:${server.address().port}`, {
+    await fetch(`http://127.0.0.1:${server.address().port}`, {
       keepalive: false,
       headers: { 'x-encoding-count': String(MAX_CONTENT_ENCODINGS + 1) }
     })
@@ -133,7 +133,7 @@ test('should reject excessive content-encoding chains', async (t) => {
   await once(server, 'listening')
 
   try {
-    await fetch(`http://localhost:${server.address().port}`, {
+    await fetch(`http://127.0.0.1:${server.address().port}`, {
       keepalive: false,
       headers: { 'x-encoding-count': '100' }
     })
@@ -149,7 +149,7 @@ test(`should decode exactly ${MAX_CONTENT_ENCODINGS} gzip content-encodings`, as
   const server = createEncodingChainServer(t, 'gzip', (count) => gzipTimes('test', count))
   await once(server, 'listening')
 
-  const response = await fetch(`http://localhost:${server.address().port}`, {
+  const response = await fetch(`http://127.0.0.1:${server.address().port}`, {
     keepalive: false,
     headers: { 'x-encoding-count': String(MAX_CONTENT_ENCODINGS) }
   })
@@ -166,7 +166,7 @@ test('should reject excessive gzip content-encoding chains', async (t) => {
 
   for (const count of [MAX_CONTENT_ENCODINGS + 1, 100]) {
     try {
-      await fetch(`http://localhost:${server.address().port}`, {
+      await fetch(`http://127.0.0.1:${server.address().port}`, {
         keepalive: false,
         headers: { 'x-encoding-count': String(count) }
       })
